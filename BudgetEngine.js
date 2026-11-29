@@ -63,6 +63,7 @@ function buildGroceryListCore({ budget, familySize, conditions = ["normal"], pri
     candidates.push({
       food,
       price,
+      priceSource: livePrice ? "live" : "estimate",
       healthScore: score,
       scorePerRupee: score / price,
       cap: Math.max(1, Math.ceil(Number(food.monthlyUnitsPerPerson || 0) * family * 1.5)),
@@ -224,11 +225,12 @@ function buildGroceryListCore({ budget, familySize, conditions = ["normal"], pri
   }
 
   const items = selected
-    .map(({ food, price, quantity, healthScore: score }) => ({
+    .map(({ food, price, priceSource, quantity, healthScore: score }) => ({
       name: food.name,
       group: food.group,
       unit: food.unit,
       price,
+      priceSource,
       quantity,
       healthScore: score,
       why: getWhy(food, selectedConditions, selectedByName.get(food.name)?.essentialFamilyScaled, family),

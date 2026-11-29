@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef, useCallback } from "react";
+import React, { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import {
   View, Text, TextInput, Button, FlatList, StyleSheet, Alert,
   ActivityIndicator, TouchableOpacity, SafeAreaView
@@ -6,10 +6,13 @@ import {
 import { collection, addDoc, serverTimestamp } from "firebase/firestore";
 import { firestore } from "./firebaseConfig";
 import { publishCart } from "./cartSync";
-const { FOOD_DB } = require("./ClinicalData");
 const { buildGroceryList } = require("./BudgetEngine");
+const { getLivePrices } = require("./PriceService");
 const { initCart, increment, decrement, cartTotal: calculateCartTotal, cartLines, canIncrement } = require("./CartLogic");
 import { theme } from "./Theme";
+import { explainList } from "./AIClient";
+import { AI_ENABLED } from "./AIConfig";
+import { PlanSummary, GroupedGroceryList, AskAIButton, AskAIModal } from "./GroceryUI";
 
 const CONDITION_OPTIONS = [
   { key: "diabetic", label: "High Diabetic" },
@@ -39,196 +42,12 @@ function conditionLabels(selectedConditions) {
     .join(", ");
 }
 
-const GroceryItemRow = React.memo(function GroceryItemRow({ item, quantity, canAdd, onIncrement, onDecrement }) {
-  return (
-    <View style={[styles.itemRow, quantity === 0 && styles.itemRowDim]}>
-      <View style={{ flex: 1 }}>
-        <Text style={styles.itemName}>{item.name}</Text>
-        <Text style={styles.itemPrice}>{item.unit} · {item.price} PKR each</Text>
-        <Text style={styles.itemWhy}>{item.why}</Text>
-      </View>
-      <View style={styles.quantityColumn}>
-        <View style={styles.stepper}>
-          <TouchableOpacity
-            accessibilityRole="button"
-            accessibilityLabel={`Remove one ${item.name}`}
-            onPress={() => onDecrement(item.name)}
-            style={[styles.btnSmall, quantity === 0 && styles.disabledButton]}
-            disabled={quantity === 0}
-          >
-            <Text style={styles.btnTxt}>-</Text>
-          </TouchableOpacity>
-          <Text style={styles.qtyTxt}>{quantity}</Text>
-          <TouchableOpacity
-            accessibilityRole="button"
-            accessibilityLabel={`Add one ${item.name}`}
-            onPress={() => onIncrement(item.name)}
-            style={[styles.btnSmall, !canAdd && styles.disabledButton]}
-            disabled={!canAdd}
-          >
-            <Text style={styles.btnTxt}>+</Text>
-          </TouchableOpacity>
-        </View>
-        {!canAdd && <Text style={styles.budgetHint}>Budget limit reached</Text>}
-      </View>
-    </View>
-  );
-});
-
 let _auth = null;
 try {
   const fb = require("./firebaseConfig");
   _auth = fb.auth || null;
 } catch (_) {}
 
-// ─────────────────────────────────────────────────────────────
-// PRICE RESOLVER — live prices (if found) → null
-// ─────────────────────────────────────────────────────────────
-function resolvePrice(itemName, liveMap) {
-  const key = itemName.toLowerCase().trim();
-  if (liveMap[key]) return liveMap[key];
-  for (const [k, v] of Object.entries(liveMap)) {
-    if (key.includes(k) || k.includes(key)) return v;
-  }
-  return null;
-}
-
-// ─────────────────────────────────────────────────────────────
-// BUSINESS RECORDER → LIVE PRICES
-// ─────────────────────────────────────────────────────────────
-const PRICE_ARTICLE_URLS = [
-  "https://www.brecorder.com/news/40449045/prices-of-food-items-remain-firm",
-];
-
-// names = keys the AI item names get matched against (lowercase)
-// find  = phrase in the article; first "Rs" price after it (same sentence) is used
-// re    = optional direct regex, group 1 (and optional group 2) = price (range → average)
-const PRICE_RULES = [
-  { names: ["chicken", "live chicken"],                find: /live chicken/i },
-  { names: ["eggs", "egg", "farm eggs"],               find: /farm eggs/i },
-  { names: ["beef", "cow meat", "beef boneless"],      re:   /without bone at Rs\s*([\d,]+)/i },
-  { names: ["beef with bone"],                         re:   /with bone available at Rs\s*([\d,]+)/i },
-  { names: ["mutton"],                                 find: /mutton/i },
-  { names: ["sugar"],                                  find: /\bsugar\b/i },
-  { names: ["flour", "atta", "wheat flour"],           find: /kilogramme flour (?:was )?selling/i },
-  { names: ["roti"],                                   find: /\broti\b/i },
-
-  { names: ["lemon"],                                  find: /\blemon\b/i },
-  { names: ["green chilli", "green chili"],            find: /green chill?i/i },
-  { names: ["tomato", "tomatoes"],                     find: /tomato/i },
-  { names: ["onion", "onions"],                        find: /\bonion/i },
-  { names: ["red potato"],                             find: /red potato/i },
-  { names: ["white potato", "potato", "potatoes", "aloo"], find: /white potato/i },
-  { names: ["peas", "matar"],                          find: /\bpeas\b/i },
-  { names: ["arvi"],                                   find: /\barvi\b/i },
-  { names: ["capsicum"],                               find: /capsicum/i },
-  { names: ["turnip", "shalgam"],                      find: /turnip/i },
-  { names: ["cucumber", "kheera"],                     find: /cucumber/i },
-  { names: ["calabash", "bottle gourd", "lauki"],      find: /calabash/i },
-
-  { names: ["rice", "sela rice", "good quality rice"], find: /good quality rice/i },
-  { names: ["low quality rice"],                       find: /low quality rice/i },
-  { names: ["broken rice", "toota rice"],              find: /toota rice/i },
-
-  { names: ["dal mash", "mash dal", "urad dal"],       find: /dal mash/i },
-  { names: ["dal masoor", "masoor dal", "masoor"],     find: /dal masoor/i },
-  { names: ["dal chilka (black)", "black dal"],        find: /dal chilka \(black\)/i },
-  { names: ["dal chilka (green)", "green dal"],        find: /dal chilka \(green\)/i },
-  { names: ["moong dal", "mung dal", "moonge"],        find: /moonge/i },
-  { names: ["dhoti dal"],                              find: /dhoti dal/i },
-  { names: ["chana dal", "dal chana", "dal channa"],   find: /dal channa/i },
-  { names: ["red bean", "red beans", "kidney beans", "rajma"], find: /red bean/i },
-  { names: ["besan", "gram flour", "baisen"],          find: /gram flour/i },
-  { names: ["white chana", "kabuli chana", "chickpeas", "chana"], find: /big-size white channa/i },
-  { names: ["small white chana"],                      find: /small-size white channa/i },
-
-  { names: ["apple", "apples"],                        find: /\bapple\b/i },
-  { names: ["banana", "bananas"],                      find: /\bbanana\b/i },
-  { names: ["guava", "gavua"],                         find: /gavua|guava/i },
-  { names: ["grapes"],                                 find: /\bgrapes\b/i },
-];
-
-// "Rs150", "Rs 150", "Rs Rs600", "Rs100-150", "Rs2800 to Rs3000", "Rs280 and Rs300"
-const PRICE_RE =
-  /Rs\.?\s*(?:Rs\.?\s*)?(\d[\d,]*)(?:\s*(?:-|–|to|and)\s*(?:Rs\.?\s*)?(\d[\d,]*))?/i;
-
-function priceFromMatch(a, b) {
-  const lo = parseFloat(String(a).replace(/,/g, ""));
-  const hi = b ? parseFloat(String(b).replace(/,/g, "")) : null;
-  const val = hi && !isNaN(hi) ? (lo + hi) / 2 : lo;
-  return val > 10 && val < 15000 ? val : null;
-}
-
-function htmlToText(html) {
-  let t = html
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)))
-    .replace(/\s+/g, " ");
-  // keep only the article body
-  const start = t.indexOf("PESHAWAR");
-  const end   = t.indexOf("Copyright Business Recorder");
-  if (start >= 0) t = t.slice(start, end > start ? end : undefined);
-  return t;
-}
-
-function parseArticlePrices(text) {
-  const map = {};
-  const sentences = text.split(/\.\s+(?=[A-Z])/);
-
-  for (const rule of PRICE_RULES) {
-    let price = null;
-
-    if (rule.re) {
-      const m = text.match(rule.re);
-      if (m) price = priceFromMatch(m[1], m[2]);
-    } else {
-      for (const s of sentences) {
-        const hit = s.match(rule.find);
-        if (!hit) continue;
-        const after = s.slice(hit.index + hit[0].length);
-        const pm = after.match(PRICE_RE);
-        if (pm) {
-          price = priceFromMatch(pm[1], pm[2]);
-          if (price) break;
-        }
-      }
-    }
-
-    if (price) rule.names.forEach((n) => { if (!map[n]) map[n] = price; });
-  }
-  return map;
-}
-
-async function fetchLivePrices() {
-  const map = {};
-  for (const url of PRICE_ARTICLE_URLS) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10000);
-      const res = await fetch(url, {
-        signal: controller.signal,
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36",
-          Accept: "text/html",
-        },
-      });
-      clearTimeout(timer);
-      if (!res.ok) continue;
-      const html = await res.text();
-      const found = parseArticlePrices(htmlToText(html));
-      for (const [k, v] of Object.entries(found)) if (!map[k]) map[k] = v;
-    } catch (_) {}
-  }
-  return map;
-}
-
-// ─────────────────────────────────────────────────────────────
 // MAIN COMPONENT
 // ─────────────────────────────────────────────────────────────
 export default function GroceryScreen() {
@@ -240,18 +59,13 @@ export default function GroceryScreen() {
   const [cart, setCart]                   = useState({});
   const [isCartExpanded, setIsCartExpanded] = useState(false);
   const [hasGenerated, setHasGenerated]   = useState(false);
-
-  const liveMapRef = useRef({});
-
-  useEffect(() => {
-    let cancelled = false;
-    fetchLivePrices()
-      .then((map) => {
-        if (!cancelled && Object.keys(map).length > 0) liveMapRef.current = map;
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, []);
+  const [priceMeta, setPriceMeta] = useState(null);
+  const [planSummary, setPlanSummary] = useState(null);
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [summaryConditions, setSummaryConditions] = useState(["normal"]);
+  const [generationId, setGenerationId] = useState(0);
+  const [isAskAIVisible, setIsAskAIVisible] = useState(false);
+  const summaryRequest = useRef(0);
 
   // Module 6 (Shopping) shows exactly this cart
   useEffect(() => {
@@ -285,25 +99,34 @@ export default function GroceryScreen() {
     try { userEmail = _auth?.currentUser?.email || "anonymous"; } catch (_) {}
 
     try {
-      const priceMap = {};
-      for (const food of FOOD_DB) {
-        for (const name of [food.name, ...(food.aliases || [])]) {
-          const livePrice = resolvePrice(name, liveMapRef.current);
-          if (Number.isFinite(Number(livePrice)) && Number(livePrice) > 0) {
-            priceMap[name] = Number(livePrice);
-          }
-        }
-      }
+      const livePrices = await getLivePrices();
+      setPriceMeta(livePrices.meta);
       const result = buildGroceryList({
         budget,
         familySize,
         conditions: selectedConditions,
-        priceMap,
+        priceMap: livePrices.priceMap,
       });
       setHasGenerated(true);
       setResultData(result.items);
       setCart(initCart(result.items));
       setIsCartExpanded(false);
+      const generatedConditions = [...selectedConditions];
+      const requestId = ++summaryRequest.current;
+      setSummaryConditions(generatedConditions);
+      setPlanSummary(null);
+      setSummaryLoading(true);
+      setGenerationId((current) => current + 1);
+      void explainList({ items: result.items, conditions: generatedConditions, familySize: Number(familySize) })
+        .then((explanation) => { if (requestId === summaryRequest.current) setPlanSummary(explanation); })
+        .catch(() => {
+          if (requestId === summaryRequest.current) setPlanSummary({
+            summary: `This list includes ${result.items.length} foods for your selected preferences.`,
+            itemNotes: Object.fromEntries(result.items.map((item) => [item.name, item.why || "Included by the grocery rule engine."])),
+            origin: "template",
+          });
+        })
+        .finally(() => { if (requestId === summaryRequest.current) setSummaryLoading(false); });
       if (result.items.length > 0) {
         const plannedTotal = result.items.reduce((sum, item) => sum + item.price * item.quantity, 0);
         // Forecast sums each stored price; persist each line total while keeping the unit price too.
@@ -332,10 +155,7 @@ export default function GroceryScreen() {
     }
   };
 
-  return (
-    <SafeAreaView style={styles.container}>
-      <FlatList
-        ListHeaderComponent={
+  const listHeader = (
           <>
             <Text style={styles.headerTitle}>AI Smart Grocery</Text>
             <View style={styles.inputBox}>
@@ -380,25 +200,38 @@ export default function GroceryScreen() {
             </View>
 
             {loading && <ActivityIndicator size="large" color="#556B2F" style={{ margin: 20 }} />}
+            {hasGenerated && priceMeta && (
+              <Text style={styles.priceSourceCaption}>
+                {priceMeta.origin === "live" || priceMeta.origin === "cache"
+                  ? `Staple prices from WFP (${priceMeta.market || "Punjab"}, ${priceMeta.asOf ? new Date(`${priceMeta.asOf}-01T00:00:00`).toLocaleDateString(undefined, { month: "long", year: "numeric" }) : "recent month"}). Other items use estimated prices.`
+                  : "Live prices unavailable. Estimated prices used."}
+              </Text>
+            )}
+            {hasGenerated && <PlanSummary
+              items={resultData}
+              conditions={CONDITION_OPTIONS.filter(({ key }) => summaryConditions.includes(key)).map(({ label }) => label)}
+              familySize={familySize}
+              summary={planSummary}
+              loading={summaryLoading}
+            />}
           </>
-        }
-        data={resultData}
-        ListEmptyComponent={hasGenerated && !loading ? (
-          <Text style={styles.emptyMessage}>No suitable foods fit this budget. Try increasing the budget or adjusting your selections.</Text>
-        ) : null}
-        keyExtractor={(item) => item.name}
-        extraData={cart}
-        renderItem={({ item }) => (
-          <GroceryItemRow
-            item={item}
-            quantity={cart[item.name] || 0}
-            canAdd={canIncrement(cart, resultData, item.name, enteredBudget)}
-            onIncrement={incrementItem}
-            onDecrement={decrementItem}
-          />
-        )}
-        contentContainerStyle={{ paddingBottom: 180 }}
+  );
+
+  return (
+    <SafeAreaView style={styles.container}>
+      <GroupedGroceryList
+        items={resultData}
+        cart={cart}
+        notes={planSummary?.itemNotes}
+        canIncrement={(name) => canIncrement(cart, resultData, name, enteredBudget)}
+        onIncrement={incrementItem}
+        onDecrement={decrementItem}
+        header={listHeader}
+        emptyState={hasGenerated && !loading ? <Text style={styles.emptyMessage}>No suitable foods fit this budget. Try increasing the budget or adjusting your selections.</Text> : null}
       />
+
+      {AI_ENABLED && hasGenerated && <AskAIButton onPress={() => setIsAskAIVisible(true)} />}
+      {AI_ENABLED && <AskAIModal visible={isAskAIVisible} onClose={() => setIsAskAIVisible(false)} items={resultData} conditions={summaryConditions} generationId={generationId} />}
 
       <View style={styles.cartDock}>
         {isCartExpanded && (
@@ -457,19 +290,8 @@ const styles = StyleSheet.create({
   conditionChipTextSelected: { color: "#fff", fontWeight: "600" },
   dietHelper: { color: theme.muted, fontSize: 12, marginBottom: 8 },
   bold:         { fontWeight: "bold" },
-  itemRow:      { backgroundColor: "#fff", padding: 15, borderRadius: 12, marginVertical: 5, flexDirection: "row", alignItems: "center", borderLeftWidth: 5, borderLeftColor: "#556B2F", elevation: 2 },
-  itemRowDim:   { opacity: 0.45 },
-  itemName:     { fontSize: 14, fontWeight: "bold" },
-  itemPrice:    { fontSize: 13, color: "#556B2F", fontWeight: "bold" },
-  itemWhy:      { fontSize: 12, color: "#6F7A70", marginTop: 3 },
+  priceSourceCaption: { fontSize: 11, color: "#6F7A70", marginTop: 8, marginBottom: 4, textAlign: "center" },
   emptyMessage: { color: "#6F7A70", textAlign: "center", padding: 24, lineHeight: 20 },
-  quantityColumn: { alignItems: "center", marginLeft: 8 },
-  stepper:      { flexDirection: "row", alignItems: "center", backgroundColor: "#f1f2f6", borderRadius: 10, padding: 4 },
-  btnSmall:     { width: 35, height: 35, backgroundColor: "#556B2F", justifyContent: "center", alignItems: "center", borderRadius: 8 },
-  disabledButton: { opacity: 0.35 },
-  budgetHint:   { color: "#9b2c2c", fontSize: 10, marginTop: 4, textAlign: "center", maxWidth: 112 },
-  btnTxt:       { color: "#fff", fontSize: 20, fontWeight: "bold" },
-  qtyTxt:       { marginHorizontal: 12, fontWeight: "bold" },
   cartDock:     { position: "absolute", left: 0, right: 0, bottom: 0, zIndex: 10 },
   cartPanel:    { backgroundColor: "#fff", marginHorizontal: 4, padding: 12, borderTopLeftRadius: 16, borderTopRightRadius: 16, elevation: 10 },
   cartPanelTitle: { fontSize: 16, fontWeight: "bold", marginBottom: 6 },
